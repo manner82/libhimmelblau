@@ -432,7 +432,7 @@ pub unsafe extern "C" fn broker_init(
         transport_key,
         cert_key,
         #[cfg(feature = "set_timeout")]
-        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(30),
         #[cfg(feature = "ipvers")]
         &[IpVersion::V4, IpVersion::V6],
     ) {

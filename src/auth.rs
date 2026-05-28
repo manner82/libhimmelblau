@@ -1528,9 +1528,9 @@ impl ClientApplication {
         let jar = Arc::new(CookieStoreMutex::new(CookieStore::default()));
 
         #[cfg(feature = "set_timeout")]
-        let (timeout, connect_timeout) = { (timeout, min(timeout / 2, Duration::from_secs(3))) };
+        let (timeout, connect_timeout) = { (timeout, min(timeout / 2, Duration::from_secs(30))) };
         #[cfg(not(feature = "set_timeout"))]
-        let (timeout, connect_timeout) = (Duration::from_secs(3), Duration::from_secs(1));
+        let (timeout, connect_timeout) = (Duration::from_secs(30), Duration::from_secs(10));
 
         #[allow(unused_mut)]
         let mut builder = reqwest::Client::builder()
