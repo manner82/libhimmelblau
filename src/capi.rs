@@ -55,6 +55,8 @@ use tracing_subscriber::{EnvFilter, FmtSubscriber};
 use crate::auth::*;
 use crate::c_helper::*;
 use crate::c_helper::{make_error, no_error, MSAL_ERROR, MSAL_ERROR_CODE};
+#[cfg(feature = "broker")]
+use crate::graph::{Graph, GroupObject};
 use crate::serializer::{deserialize_obj, serialize_obj};
 #[cfg(feature = "broker")]
 use crate::EnrollAttrs;
@@ -73,6 +75,12 @@ pub struct MachineKey(MachineKeyIn);
 pub struct LoadableMachineKey(LoadableMachineKeyIn);
 #[cfg(feature = "broker")]
 pub struct SealedData(SealedDataIn);
+#[cfg(feature = "broker")]
+#[repr(C)]
+pub struct GraphGroup {
+    pub id: *mut c_char,
+    pub display_name: *mut c_char,
+}
 
 macro_rules! serialize_and_deserialize_funcs {
     ($type:ty) => {
@@ -2040,6 +2048,271 @@ pub unsafe extern "C" fn user_token_access_token(
     c_str_from_object_option_string!(token, access_token, out)
 }
 
+#[cfg(feature = "broker")]
+fn free_graph_group_strings(groups: &[GraphGroup]) {
+    for group in groups {
+        if !group.id.is_null() {
+            unsafe {
+                let _ = CString::from_raw(group.id);
+            }
+        }
+        if !group.display_name.is_null() {
+            unsafe {
+                let _ = CString::from_raw(group.display_name);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "broker")]
+fn graph_groups_to_c_output(
+    groups: Vec<GroupObject>,
+    out_groups: *mut *mut GraphGroup,
+    out_count: *mut c_int,
+) -> *mut MSAL_ERROR {
+    if groups.is_empty() {
+        unsafe {
+            *out_groups = std::ptr::null_mut();
+            *out_count = 0;
+        }
+        return no_error();
+    }
+
+    let mut c_groups: Vec<GraphGroup> = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let id = wrap_string(&group.id);
+        if id.is_null() {
+            free_graph_group_strings(&c_groups);
+            return make_error(
+                MSAL_ERROR_CODE::NO_MEMORY,
+                "Failed to convert group id".to_string(),
+            );
+        }
+
+        let display_name = match &group.displayname {
+            Some(display_name) => {
+                let ptr = wrap_string(display_name);
+                if ptr.is_null() {
+                    unsafe {
+                        let _ = CString::from_raw(id);
+                    }
+                    free_graph_group_strings(&c_groups);
+                    return make_error(
+                        MSAL_ERROR_CODE::NO_MEMORY,
+                        "Failed to convert group display name".to_string(),
+                    );
+                }
+                ptr
+            }
+            None => std::ptr::null_mut(),
+        };
+
+        c_groups.push(GraphGroup { id, display_name });
+    }
+
+    let count = c_groups.len();
+    let boxed_slice = c_groups.into_boxed_slice();
+    let raw_ptr = Box::into_raw(boxed_slice) as *mut GraphGroup;
+
+    unsafe {
+        *out_groups = raw_ptr;
+        *out_count = count as c_int;
+    }
+
+    no_error()
+}
+
+/// Request the signed-in user's direct group memberships from Microsoft Graph.
+///
+/// # Safety
+///
+/// The calling function must ensure that `access_token` is a valid C string and
+/// that `out_groups` and `out_count` are valid output pointers.
+#[cfg(feature = "broker")]
+#[no_mangle]
+pub unsafe extern "C" fn graph_request_user_groups(
+    access_token: *const c_char,
+    out_groups: *mut *mut GraphGroup,
+    out_count: *mut c_int,
+) -> *mut MSAL_ERROR {
+    let access_token = match wrap_c_char(access_token) {
+        Some(access_token) => access_token,
+        None => {
+            return make_error(
+                MSAL_ERROR_CODE::INVALID_POINTER,
+                "Invalid access_token parameter!".to_string(),
+            )
+        }
+    };
+
+    if out_groups.is_null() || out_count.is_null() {
+        return make_error(
+            MSAL_ERROR_CODE::INVALID_POINTER,
+            "Invalid output parameter!".to_string(),
+        );
+    }
+
+    let groups = match runtime::Runtime::new() {
+        Ok(rt) => match rt.block_on(async {
+            let graph = Graph::new(
+                "odc.officeapps.live.com",
+                "",
+                Some("login.microsoftonline.com"),
+                Some("common"),
+                Some("https://graph.microsoft.com"),
+                #[cfg(feature = "set_timeout")]
+                std::time::Duration::from_secs(30),
+                #[cfg(feature = "ipvers")]
+                &[],
+            )
+            .await?;
+            graph.request_user_groups(&access_token).await
+        }) {
+            Ok(groups) => groups,
+            Err(e) => return make_error_from_msal_error(e),
+        },
+        Err(e) => return make_error(MSAL_ERROR_CODE::NO_MEMORY, e.to_string()),
+    };
+
+    graph_groups_to_c_output(groups, out_groups, out_count)
+}
+
+/// Request the signed-in user's direct group memberships by object id.
+///
+/// # Safety
+///
+/// The calling function must ensure that `access_token` and `object_id` are
+/// valid C strings and that `out_groups` and `out_count` are valid output
+/// pointers.
+#[cfg(feature = "broker")]
+#[no_mangle]
+pub unsafe extern "C" fn graph_request_user_groups_by_user_id(
+    access_token: *const c_char,
+    object_id: *const c_char,
+    out_groups: *mut *mut GraphGroup,
+    out_count: *mut c_int,
+) -> *mut MSAL_ERROR {
+    let access_token = match wrap_c_char(access_token) {
+        Some(access_token) => access_token,
+        None => {
+            return make_error(
+                MSAL_ERROR_CODE::INVALID_POINTER,
+                "Invalid access_token parameter!".to_string(),
+            )
+        }
+    };
+    let object_id = match wrap_c_char(object_id) {
+        Some(object_id) => object_id,
+        None => {
+            return make_error(
+                MSAL_ERROR_CODE::INVALID_POINTER,
+                "Invalid object_id parameter!".to_string(),
+            )
+        }
+    };
+
+    if out_groups.is_null() || out_count.is_null() {
+        return make_error(
+            MSAL_ERROR_CODE::INVALID_POINTER,
+            "Invalid output parameter!".to_string(),
+        );
+    }
+
+    let groups = match runtime::Runtime::new() {
+        Ok(rt) => match rt.block_on(async {
+            let graph = Graph::new(
+                "odc.officeapps.live.com",
+                "",
+                Some("login.microsoftonline.com"),
+                Some("common"),
+                Some("https://graph.microsoft.com"),
+                #[cfg(feature = "set_timeout")]
+                std::time::Duration::from_secs(30),
+                #[cfg(feature = "ipvers")]
+                &[],
+            )
+            .await?;
+            graph
+                .request_user_groups_by_user_id(&access_token, &object_id)
+                .await
+        }) {
+            Ok(groups) => groups,
+            Err(e) => return make_error_from_msal_error(e),
+        },
+        Err(e) => return make_error(MSAL_ERROR_CODE::NO_MEMORY, e.to_string()),
+    };
+
+    graph_groups_to_c_output(groups, out_groups, out_count)
+}
+
+/// Request the signed-in user's transitive group memberships by object id.
+///
+/// # Safety
+///
+/// The calling function must ensure that `access_token` and `object_id` are
+/// valid C strings and that `out_groups` and `out_count` are valid output
+/// pointers.
+#[cfg(feature = "broker")]
+#[no_mangle]
+pub unsafe extern "C" fn graph_request_user_transitive_groups_by_user_id(
+    access_token: *const c_char,
+    object_id: *const c_char,
+    out_groups: *mut *mut GraphGroup,
+    out_count: *mut c_int,
+) -> *mut MSAL_ERROR {
+    let access_token = match wrap_c_char(access_token) {
+        Some(access_token) => access_token,
+        None => {
+            return make_error(
+                MSAL_ERROR_CODE::INVALID_POINTER,
+                "Invalid access_token parameter!".to_string(),
+            )
+        }
+    };
+    let object_id = match wrap_c_char(object_id) {
+        Some(object_id) => object_id,
+        None => {
+            return make_error(
+                MSAL_ERROR_CODE::INVALID_POINTER,
+                "Invalid object_id parameter!".to_string(),
+            )
+        }
+    };
+
+    if out_groups.is_null() || out_count.is_null() {
+        return make_error(
+            MSAL_ERROR_CODE::INVALID_POINTER,
+            "Invalid output parameter!".to_string(),
+        );
+    }
+
+    let groups = match runtime::Runtime::new() {
+        Ok(rt) => match rt.block_on(async {
+            let graph = Graph::new(
+                "odc.officeapps.live.com",
+                "",
+                Some("login.microsoftonline.com"),
+                Some("common"),
+                Some("https://graph.microsoft.com"),
+                #[cfg(feature = "set_timeout")]
+                std::time::Duration::from_secs(30),
+                #[cfg(feature = "ipvers")]
+                &[],
+            )
+            .await?;
+            graph
+                .request_user_transitive_groups_by_user_id(&access_token, &object_id)
+                .await
+        }) {
+            Ok(groups) => groups,
+            Err(e) => return make_error_from_msal_error(e),
+        },
+        Err(e) => return make_error(MSAL_ERROR_CODE::NO_MEMORY, e.to_string()),
+    };
+
+    graph_groups_to_c_output(groups, out_groups, out_count)
+}
+
 /// # Safety
 ///
 /// The calling function must ensure that the `token` raw pointer is valid and
@@ -2390,6 +2663,24 @@ pub unsafe extern "C" fn loadable_ms_hello_key_free(input: *mut LoadableMsHelloK
 #[no_mangle]
 pub unsafe extern "C" fn user_token_free(input: *mut UserToken) {
     free_object!(input);
+}
+
+/// Free an array returned by graph_request_user_groups.
+///
+/// # Safety
+///
+/// The calling function must ensure that `groups` was returned by
+/// graph_request_user_groups and that `count` matches the returned length.
+#[cfg(feature = "broker")]
+#[no_mangle]
+pub unsafe extern "C" fn graph_user_groups_free(groups: *mut GraphGroup, count: c_int) {
+    if groups.is_null() || count <= 0 {
+        return;
+    }
+
+    let slice = std::ptr::slice_from_raw_parts_mut(groups, count as usize);
+    let boxed_slice = unsafe { Box::from_raw(slice) };
+    free_graph_group_strings(&boxed_slice);
 }
 
 /// # Safety
