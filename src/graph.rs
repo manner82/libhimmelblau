@@ -127,8 +127,8 @@ pub struct UserObject {
 
 #[derive(Debug, Deserialize)]
 pub struct GroupObject {
-    #[serde(rename = "displayName")]
-    pub displayname: String,
+    #[serde(rename = "displayName", default)]
+    pub displayname: Option<String>,
     pub id: String,
     pub gid: Option<u32>,
 }
@@ -420,26 +420,57 @@ impl Graph {
     pub async fn request_user_groups(
         &self,
         access_token: &str,
-    ) -> Result<Vec<DirectoryObject>, MsalError> {
-        let url = &format!("{}/v1.0/me/memberOf?$top=999", self.graph_url().await?);
+    ) -> Result<Vec<GroupObject>, MsalError> {
+        let url = &format!(
+            "{}/v1.0/me/memberOf/microsoft.graph.group?$top=999",
+            self.graph_url().await?
+        );
         self.fetch_all_pages(url, access_token)
             .await
-            .map(|objs: Vec<DirectoryObject>| objs)
+            .map(|objs: Vec<GroupObject>| objs)
     }
 
     pub async fn request_user_groups_by_user_id(
         &self,
         access_token: &str,
         object_id: &str,
-    ) -> Result<Vec<DirectoryObject>, MsalError> {
+    ) -> Result<Vec<GroupObject>, MsalError> {
         let url = &format!(
-            "{}/v1.0/users/{}/memberOf?$top=999",
+            "{}/v1.0/users/{}/memberOf/microsoft.graph.group?$top=999",
             self.graph_url().await?,
             object_id
         );
         self.fetch_all_pages(url, access_token)
             .await
-            .map(|objs: Vec<DirectoryObject>| objs)
+            .map(|objs: Vec<GroupObject>| objs)
+    }
+
+    pub async fn request_user_transitive_groups(
+        &self,
+        access_token: &str,
+    ) -> Result<Vec<GroupObject>, MsalError> {
+        let url = &format!(
+            "{}/v1.0/me/transitiveMemberOf/microsoft.graph.group?$top=999",
+            self.graph_url().await?
+        );
+        self.fetch_all_pages(url, access_token)
+            .await
+            .map(|objs: Vec<GroupObject>| objs)
+    }
+
+    pub async fn request_user_transitive_groups_by_user_id(
+        &self,
+        access_token: &str,
+        object_id: &str,
+    ) -> Result<Vec<GroupObject>, MsalError> {
+        let url = &format!(
+            "{}/v1.0/users/{}/transitiveMemberOf/microsoft.graph.group?$top=999",
+            self.graph_url().await?,
+            object_id
+        );
+        self.fetch_all_pages(url, access_token)
+            .await
+            .map(|objs: Vec<GroupObject>| objs)
     }
 
     pub async fn assign_device_to_user(
